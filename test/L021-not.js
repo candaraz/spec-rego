@@ -78,3 +78,72 @@ test('a brace after not reads as a set term, the way OPA parses it without futur
   assert.equal(run('not {input.a}', { input: '{"a":true}' }), '[]');
   assert.equal(run('not {[1,2]}'), '[]');
 });
+
+test('negated body: enabled by future.keywords.not, rego.v2, and the bare wildcard', () => {
+  const bodyFalse = (imp) => ['package t\n' + imp + '\np if { not { false } }\n'];
+  for (const imp of ['import future.keywords.not', 'import rego.v2', 'import future.keywords']) {
+    assert.equal(
+      run('data.t.p = x', { modules: bodyFalse(imp) }),
+      '[{"bindings":{"x":true},"expressions":[{"text":"data.t.p = x","value":true}]}]',
+    );
+  }
+  const both = (input) => run('data.t.p = x', {
+    input,
+    modules: ['package t\nimport rego.v2\np if { not { input.a; input.b } }\n'],
+  });
+  assert.equal(both('{"a":true,"b":true}'), '[]');
+  assert.equal(
+    both('{"a":true,"b":false}'),
+    '[{"bindings":{"x":true},"expressions":[{"text":"data.t.p = x","value":true}]}]',
+  );
+});
+
+test('negated body: nesting, rule-head position, and locals bound inside it', () => {
+  // Nested: the inner `not { false }` holds, so the outer body holds, so the outer `not` fails.
+  assert.equal(
+    run('data.t.p = x', { modules: ['package t\nimport future.keywords.not\np if { not { not { false } } }\n'] }),
+    '[]',
+  );
+  // `p if not { false }`: the rule body itself is the negated body.
+  assert.equal(
+    run('data.negation.p = x', { modules: ['package negation\n\nimport future.keywords.not\n\np if not {\n  false\n}\n'] }),
+    '[{"bindings":{"x":true},"expressions":[{"text":"data.negation.p = x","value":true}]}]',
+  );
+  // A variable bound inside the negated body is local to it: the body holds, so `not` fails.
+  assert.equal(
+    run('data.t.p = x', { modules: ['package t\nimport future.keywords.not\np if { not { x = 1 } }\n'] }),
+    '[]',
+  );
+  // `:=` inside the negated body is scoped there too: the body is undefined, so `not` holds.
+  assert.equal(
+    run('data.t.p = x', { modules: ['package t\nimport future.keywords.not\np if { not { x := 1\n x == 2 } }\n'] }),
+    '[{"bindings":{"x":true},"expressions":[{"text":"data.t.p = x","value":true}]}]',
+  );
+  // ex141: `a` bound outside, `:=` inside the negated body shadows it locally.
+  assert.equal(
+    run('data.negation.p = x', { modules: ['package negation\n\nimport future.keywords.not\n\np if {\n  a = 2\n  not {\n    a := 1\n    a == 3\n  }\n  a == 2\n}\n'] }),
+    '[{"bindings":{"x":true},"expressions":[{"text":"data.negation.p = x","value":true}]}]',
+  );
+});
+
+test('negated body: poison and errors inside behave as they do for not expr', () => {
+  // An undefined argument poisons the call inside the body: the body is undefined in the
+  // poisoning way, so `not` does not hold.
+  assert.equal(
+    run('data.t.p = x', { modules: ['package t\nimport future.keywords.not\np if { not { x = count(data.missing) } }\n'] }),
+    '[]',
+  );
+  // An error inside the body propagates out of the negation.
+  throws('data.t.p = x', 'RegoError', 'rego_type_error', 'count: invalid argument(s)', {
+    modules: ['package t\nimport future.keywords.not\np if { not { x = count(1) } }\n'],
+  });
+});
+
+test('negated body: an empty body and set-shaped content are parse errors when enabled', () => {
+  throws('data.t.p = x', 'RegoError', 'rego_parse_error', 'found empty body', {
+    modules: ['package t\nimport future.keywords.not\np if { not {} }\n'],
+  });
+  throws('data.t.p = x', 'RegoError', 'rego_parse_error', 'expected ";" or newline between expressions', {
+    modules: ['package t\nimport future.keywords.not\np if { not {1, 2} }\n'],
+  });
+});

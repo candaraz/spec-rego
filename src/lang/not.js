@@ -14,12 +14,14 @@
 //   `not` holds — but only directly: a nested undefined call inside it still poisons (`not 1/0 = 1` and
 //   `not equal(abs(data.missing), 1)` are undefined), as does a composite containing an undefined element
 //   (`not [data.missing] = [1]` is undefined).
-// - `not { body }` and `not (a or b)` need `import future.keywords`, which is L016-imports' (unlanded), so
-//   without it a `{` after `not` reads as a set term, the way OPA parses it; `not not x` is a parse error
-//   ("unexpected not keyword") in OPA, so the parser refuses it here too.
+// - `not { body }` is a negated body only when the module imports `future.keywords`, `future.keywords.not`,
+//   or `rego.v2`; without one of those a `{` after `not` reads as a set term, the way OPA parses it
+//   (`not { false }` is undefined, `not { input.a; input.b }` a parse error). `not (a or b)` still needs
+//   L037-logic-ops' `and`/`or`. `not not x` is a parse error ("unexpected not keyword") in OPA, so the
+//   parser refuses it here too.
 
 import { evalLiteral, first, intercept } from '../core/eval.js';
-import { parseLiteralImpl } from '../parser/body.js';
+import { parseBodyImpl, parseLiteralImpl } from '../parser/body.js';
 import { defineNode, defineSyntax } from '../core/registry.js';
 
 // The unification family: `=`, `==` and `:=` treat a directly undefined ref or variable argument as
@@ -145,9 +147,47 @@ function* notEnvs(literal, env) {
   yield env;
 }
 
+// Whether the module being parsed enables the `not { body }` form: OPA v1.23.0 reads `{` after `not` as a
+// negated body only when the module imports `future.keywords` (bare wildcard), `future.keywords.not`, or
+// `rego.v2`; without one of those it is a set term. The parser core records only `and`/`or` in `p.logic`
+// (recordLogicImport, L003-parser), so the gate is read here, off the token stream: an `import` keyword can
+// only appear as a module-level import statement, and imports precede the rules, so the exact token sequence
+// before the `not` cannot occur spuriously (a string is a single token, comments are not tokens). The
+// cleaner home for this gate would be the parser recording keyword imports; that file is L003's, not this
+// leaf's, so it stays here until the parser does.
+// A token matches `value`; for '.' it must also be punctuation, so a string "." cannot match.
+function tokenIs(token, value) {
+  if (token === undefined || token.value !== value) return false;
+  return value !== '.' || token.type === 'punct';
+}
+
+function bodyFormEnabled(p) {
+  const tokens = p.tokens;
+  for (let i = 0; i < p.pos; i += 1) {
+    if (tokens[i].type !== 'keyword' || tokens[i].value !== 'import') continue;
+    if (tokenIs(tokens[i + 1], 'rego') && tokenIs(tokens[i + 2], '.') && tokenIs(tokens[i + 3], 'v2')) return true;
+    if (!tokenIs(tokens[i + 1], 'future') || !tokenIs(tokens[i + 2], '.') || !tokenIs(tokens[i + 3], 'keywords')) continue;
+    if (!tokenIs(tokens[i + 4], '.')) return true; // bare `import future.keywords`
+    if (tokenIs(tokens[i + 5], 'not')) return true;
+  }
+  return false;
+}
+
 // `not <literal>`: the inner literal is parsed the same way any literal is, then marked negated.
 // A second `not` is a parse error, the way OPA rejects `not not x`.
+// `not { body }`: when the module enables the form (see bodyFormEnabled), `{` opens a negated body — the
+// body as a conjunction, negated — the same And shape evalNotNode already uses for a Not node's body, so
+// every stage that walks And/Or bodies (checks, calls, refs, resolve, locals) and the evaluator's poison
+// analysis handle it with no new node kind. An empty body is a parse error, the way OPA refuses it
+// ("found empty body"). Without the import, `{` after `not` is a set term, and parsing falls through to
+// the literal below.
 function parseNot(p, start) {
+  if (p.at('{') && bodyFormEnabled(p)) {
+    p.expect('{');
+    if (p.at('}')) p.fail('found empty body');
+    const body = parseBodyImpl(p, '}');
+    return { kind: 'And', text: p.text(start), left: body, right: [], negated: true, with: [] };
+  }
   const inner = parseLiteralImpl(p);
   if (inner.negated) p.fail('unexpected not keyword');
   return { ...inner, negated: true, text: p.text(start) };
